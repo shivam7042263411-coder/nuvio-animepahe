@@ -1,7 +1,7 @@
 {
-  "name": "Nuvio Anime Torrents (SeaDex + NekoBT)",
-  "version": "3.2.1",
-  "description": "Two independent torrent providers for NuvioTV. SeaDex (seadex.moe) returns curated best releases and season batches aimed at the exact episode file; NekoBT (nekobt.to) returns the releases indexed by the tracker. Both return 1080p and above only.",
+  "name": "Nuvio Anime (SeaDex + NekoBT + Reanime)",
+  "version": "3.3.0",
+  "description": "Three independent anime providers for NuvioTV. SeaDex (seadex.moe) returns curated best torrent releases and season batches aimed at the exact episode file; NekoBT (nekobt.to) returns the releases indexed by the tracker; Reanime (reanime.cz) returns sub-only 1080p HLS streams with every subtitle the source ships. Torrent providers return 1080p and above only.",
   "author": "Nuvio Community",
   "scrapers": [
     {
@@ -50,6 +50,27 @@
       "supportedFormats": [
         "mkv",
         "mp4"
+      ]
+    },
+    {
+      "id": "reanime",
+      "name": "Reanime (Sub)",
+      "description": "Sub-only 1080p HLS streams from reanime.cz, resolved to the exact show and episode by TMDB id; every subtitle the source ships (ASS, SSA, SRT, PGS) is attached, and the Japanese audio track is used",
+      "version": "1.0.0",
+      "filename": "reanime.js",
+      "supportedTypes": [
+        "movie",
+        "tv"
+      ],
+      "enabled": true,
+      "contentLanguage": [
+        "ja"
+      ],
+      "formats": [
+        "m3u8"
+      ],
+      "supportedFormats": [
+        "m3u8"
       ]
     }
   ]

@@ -1,17 +1,18 @@
-# Nuvio Anime Torrents plugin (SeaDex + NekoBT)
+# Nuvio Anime plugin (SeaDex + NekoBT + Reanime)
 
-Two **independent** torrent providers for the Nuvio app (plugin format,
-QuickJS):
+Three **independent** providers for the Nuvio app (plugin format, QuickJS):
 
 - **SeaDex Torrents** (`anime-torrent.js`) — curated best releases from
   [seadex.moe](https://seadex.moe), keyed by AniList id.
 - **NekoBT Torrents** (`nekobt-torrent.js`) — the releases on
   [nekobt.to](https://nekobt.to).
+- **Reanime (Sub)** (`reanime.js`) — sub-only 1080p streaming from
+  [reanime.cz](https://reanime.cz).
 
 They are separate scrapers on purpose: each loads and returns on its own, so a
-slow or blocked nekobt.to can never hold up the SeaDex lookup (or the other way
-round). Both return **1080p and above only**, and everything plays through
-Nuvio's built-in P2P engine.
+slow or blocked source can never hold up another provider. The two torrent
+providers return **1080p and above only** and play through Nuvio's built-in P2P
+engine. Reanime is a direct HLS provider: no torrent, no P2P, no account.
 
 This replaces the earlier AnimeTosho provider. The install URL is unchanged.
 
@@ -24,9 +25,12 @@ https://raw.githubusercontent.com/shivam7042263411-coder/nuvio-animepahe/main/ma
 ```
 
 The manifest is reloaded every 6 hours, or immediately via **Refresh** in
-Plugins settings. Both providers appear as separate sources.
+Plugins settings. All three providers appear as separate sources.
 
 ## Enable playback
+
+Reanime rows stream directly; no P2P toggle is needed. For the torrent
+providers:
 
 **P2P (no account):** Settings → Playback → P2P Streaming → toggle on and accept
 the consent dialog. The defaults (Balanced profile, 2 GB cache) are fine to
@@ -34,7 +38,8 @@ start. Seeding is on by default.
 
 Torrent results are labelled **SeaDex Torrents** and **NekoBT Torrents**. Select
 one and Nuvio starts `TorrentState.Connecting → Streaming`. Debrid is not used
-for plugin streams; they always play over P2P.
+for plugin streams; they always play over P2P. Reanime rows are labelled
+**Reanime (Sub)** and start streaming immediately.
 
 ## How it works
 
@@ -56,9 +61,15 @@ content id (TMDB / IMDb / Kitsu)
     -> 1080p+ releases with at least one seeder; a season pack is resolved to
        the requested episode's file and aimed at it with torrent://hash/index
     -> magnet (name + public trackers)
+
+  Reanime (reanime.js)
+    -> reanime.cz search -> the site's own page for this show and season
+    -> /api/flix/<anilist>/<episode> -> its sub flixcloud links
+    -> decrypt the 1080p HLS playlist and inline the AES key
+    -> data: m3u8 + every subtitle the page lists (ASS/SSA/SRT/PGS)
 ```
 
-The two do not merge or wait on each other.
+The three do not merge or wait on each other.
 
 SeaDex is keyed by **AniList id**, not by title. A season of a show is often a
 separate, arc-titled AniList entry ("Kimetsu no Yaiba: Katanakaji no Sato-hen",
@@ -146,6 +157,60 @@ Each NekoBT result is a self-contained magnet carrying the release name and four
 public trackers, so it also plays in an external client on a phone, tablet or
 desktop, not only inside Nuvio.
 
+## Reanime (reanime.cz)
+
+Reanime is a streaming source, not a tracker: the sub version of an episode is
+served as HLS from flixcloud. The provider is **sub-only** and **1080p-only**.
+The Japanese audio track is kept; the English dub rendition on the same stream
+is dropped.
+
+### Mapping the episode
+
+AniList ids that Nuvio passes for anime are not always what reanime's flix API
+indexes, and its TMDB route (`/api/flix/0/<ep>?tmdb=...`) currently returns no
+servers. So the provider uses the site's own pages:
+
+1. TMDB gives the titles, then `reanime.cz/search?q=` gives candidate slugs.
+   Slugs whose name carries `-season-N` are tried first for season N.
+2. The watch page's `anime` object is read for `anilist_id`, `mal_id`,
+   `themoviedb_id` and `external_seasons.tmdb`.
+3. `external_seasons.tmdb == season` means the entry is that season, so the
+   episode number is used as-is. `external_seasons.tmdb == 0` means one entry
+   spans the whole show (One Piece), so the absolute episode is derived from
+   TMDB's per-season counts.
+4. A page whose TMDB id differs from the request is rejected, so a sequel cannot
+   serve the wrong show, and a page mapped to a different season is never used as
+   a fallback. If no page matches the season, Reanime returns nothing rather than
+   guess.
+
+### Why a data: URI
+
+flixcloud obfuscates every playlist body (base64 + XOR with a key its page
+derives in WebAssembly), and QuickJS has no WebAssembly. The provider asks
+[enc-dec.app](https://enc-dec.app) to run the page's own decryption — the same
+chain the CloudStream plugin uses — then:
+
+- Keeps the **1920x1080** `EXT-X-STREAM-INF` variant and nothing else.
+- Fetches the `key.bin` (16 bytes) and inlines it as a `data:` URI, because a
+  relative `URI="key.bin"` would resolve against the playlist's base, which is
+  the `data:` document. No relative URL can be allowed to survive.
+- Keeps only the `DEFAULT=YES` audio rendition (Japanese) and inlines its
+  playlist the same way.
+- Emits a `data:application/vnd.apple.mpegurl;base64,...` master whose variant
+  and audio entries are themselves `data:` m3u8s.
+
+Segments stay on flixcloud's CDN and require `Referer: https://flixcloud.cc/`;
+that header rides on the result, and Nuvio applies it to every segment request.
+The playlist is self-contained, so no request goes back through the plugin.
+
+### Subtitles
+
+Every subtitle the flixcloud page lists is returned, whatever its format — ASS,
+SSA, SRT and PGS included. The page's own label is split: `language` becomes
+"English" and `name` keeps "English (ASS / Main)", so multiple tracks for one
+language stay distinguishable. Subtitle hosts are fetched directly (no flixcloud
+referer is needed).
+
 ## Content ids
 
 Nuvio usually converts the active meta provider's id to a TMDB number first. The
@@ -184,6 +249,25 @@ Each result is:
 SeaDex carries no seeder count, so its `seeders` is `null`; NekoBT rows report
 the live seeder count and append it to the language line.
 
+A Reanime row is a different shape — streaming, not torrent:
+
+```js
+{
+  title: "MASHLE: MAGIC AND MUSCLES S2E1",
+  name: "Reanime HD-1 (Sub)",
+  url: "data:application/vnd.apple.mpegurl;base64,...", // self-contained master
+  quality: "1080p",
+  language: "Sub",
+  provider: "reanime",
+  type: "hls",
+  headers: { Referer: "https://flixcloud.cc/", "User-Agent": "..." },
+  subtitles: [{ url: "...", language: "English", name: "English (ASS / Main)" }]
+}
+```
+
+`type: "hls"` makes Nuvio build a Media3 HLS source, and `DefaultDataSource`
+reads the `data:` master without touching the network.
+
 Nuvio renders `name` as the bold row label and builds the subtitle from
 `quality • size • language`. It then **re-sorts every plugin row** with
 `sortedForGroupedDisplay()` — a plain case-insensitive alphabetical sort on the
@@ -194,23 +278,23 @@ most relevant season entry, then dual audio) survives that sort.
 ### Plugin hosts differ (the Android TV sandbox has no timers)
 
 The Nuvio plugin sandbox (QuickJS) does not provide `setTimeout`/`clearTimeout`,
-and the **Android TV** runtime (`NuvioTV`) is the strictest case. Both scrapers
-detect timer support once (`typeof setTimeout === "function" &&
+and the **Android TV** runtime (`NuvioTV`) is the strictest case. The two
+torrent scrapers detect timer support once (`typeof setTimeout === "function" &&
 typeof clearTimeout === "function"`) and, when either is missing, skip their
 per-request deadline instead of calling a timer that throws `ReferenceError`.
 Requiring both halves matters: a host that bridges `setTimeout` but not
 `clearTimeout` would otherwise throw when the deadline clears. The host's own
 60 s plugin cap still bounds each call, so a slow host costs that provider's
-results, never a stuck lookup.
+results, never a stuck lookup. Reanime never uses timers at all.
 
-Both scrapers are plain ES5-style code (`var`/`function`, `async`/`await`, no
-`?.`, `??`, arrow functions or template literals) and read responses with
+All three scrapers are plain ES5-style code (`var`/`function`, `async`/`await`,
+no `?.`, `??`, arrow functions or template literals) and read responses with
 `res.text()`/`res.json()`, so nothing else depends on a mobile-only bridge
 function.
 
 ## Rate limits and request budget
 
-Each provider is bounded on its own; the two never wait on each other.
+Each provider is bounded on its own; none waits on another.
 
 - **SeaDex Torrents:** two TMDB requests, one AniList search (the romaji title;
   the English title only if that yields no strong match), then up to eight SeaDex
@@ -226,6 +310,12 @@ Each provider is bounded on its own; the two never wait on each other.
   feed the way AniList does, but it drops connections now and then, so each
   request is retried up to three times. NekoBT calls nothing else — no AniList,
   no SeaDex.
+- **Reanime:** two TMDB requests, up to three searches, up to four watch pages
+  (one per candidate, tried in order and stopped at the first match), one flix
+  API request, then the fixed flixcloud chain: page, token, m3u8, decrypt,
+  master parse, key, variant parse, audio parse. The live case is ~18 sequential
+  requests and 6–8 s; it returns at most one stream because HD-1 and HD-2 are the
+  same flixcloud episode. A 4xx is not retried; a network error gets one retry.
 
 ## Limits
 
@@ -254,6 +344,18 @@ Each provider is bounded on its own; the two never wait on each other.
   incomplete packs, and some episodes have no row at all. Those are data gaps,
   not missing plugins — the provider returns exactly what NekoBT has at 1080p+
   with at least one seeder, nothing more.
+- Reanime returns **one** stream per episode: HD-1 and HD-2 point at the same
+  flixcloud id, so there is nothing to choose between. A show reanime does not
+  index, a page with no AniList id, or an episode with no sub server returns no
+  Reanime row.
+- Reanime depends on **enc-dec.app** for flixcloud decryption. If that service is
+  down, Reanime returns nothing; the torrent providers are unaffected.
+- Reanime's `data:` master embeds the full video and audio playlists, so the
+  returned URL is large (roughly 100 KB for a 24-minute episode and larger for a
+  long one). It is built to stay under the app's URL limits, but it is much
+  bigger than a normal stream URL.
+- Reanime is **sub-only**. The provider never selects a dub server, and on a sub
+  stream it keeps the Japanese audio rendition and drops the English one.
 
 ## Files
 
@@ -261,21 +363,24 @@ Each provider is bounded on its own; the two never wait on each other.
 |------|---------|
 | `anime-torrent.js` | SeaDex provider (`getStreams`): TMDB/Kitsu resolve, AniList, SeaDex, file matching |
 | `nekobt-torrent.js` | NekoBT provider (`getStreams`): TMDB/Kitsu resolve, NekoBT media id + Torznab feed, release matching |
-| `manifest.json` | Repository manifest read by Nuvio; registers both scrapers |
+| `reanime.js` | Reanime provider (`getStreams`): TMDB resolve, reanime search/watch page, flix API, flixcloud decrypt, 1080p HLS + subtitles |
+| `manifest.json` | Repository manifest read by Nuvio; registers all three scrapers |
 | `selftest.js` | Offline checks for the SeaDex provider |
 | `selftest-nekobt.js` | Offline checks for the NekoBT provider |
+| `selftest-reanime.js` | Offline checks for the Reanime provider |
 
 Run the self-checks:
 
 ```
 node selftest.js
 node selftest-nekobt.js
+node selftest-reanime.js
 ```
 
 `tools/` is leftover AnimePahe harvesting tooling and is not used by the
 installed plugin. `subs/` is left over from the AnimeTosho subtitle-index
-feature; neither provider uses it (the SeaDex MKVs already carry their group's
-subtitles).
+feature; the torrent providers do not use it (their MKVs carry their group's
+subtitles), and Reanime takes the subtitles its source lists.
 
 ## Rollback
 
