@@ -116,7 +116,9 @@ const AUDIO = [
 const FLIX_HTML =
     "<html><body><script>__DATA__=data: [null,null,{type:\"data\",data:{" +
     "subtitles:[" +
-    '{url:"https://subs.example/a.ass",language:"English (ASS / Main)",format:"ass",default:true},' +
+    // Signs-and-songs listed first, exactly as flixcloud does for a real page.
+    '{url:"https://subs.example/z.ass",language:"English (Signs & Songs)",format:"ass",default:false},' +
+    '{url:"https://subs.example/a.ass",language:"English (Dialogue)",format:"ass",default:true},' +
     '{url:"https://subs.example/b.ssa",language:"Japanese (SSA / Signs)",format:"ssa"},' +
     '{url:"https://subs.example/c.srt",language:"Spanish (SRT / Main)",format:"srt"},' +
     '{url:"https://subs.example/d.sup",language:"English (PGS / Forced)",format:"sup"}' +
@@ -281,12 +283,18 @@ check("manifest: SeaDex still registered", manifest.scrapers.filter((s) => s.id 
     check("e2e: dub audio never fetched", calls.parse.some((u) => u.indexOf("english.m3u8") !== -1), false);
     check("e2e: 720p never fetched", calls.parse.some((u) => u.indexOf("720.m3u8") !== -1), false);
 
-    // Subtitles: all four formats survive, with language and format in the label.
-    check("subs: every format kept", (s.subtitles || []).length, 4);
-    check("subs: languages", (s.subtitles || []).map((x) => x.language), ["English", "Japanese", "Spanish", "English"]);
-    check("subs: ASS kept", (s.subtitles || []).some((x) => x.url.indexOf(".ass") !== -1), true);
-    check("subs: SSA kept", (s.subtitles || []).some((x) => x.url.indexOf(".ssa") !== -1), true);
-    check("subs: format stays in the label", (s.subtitles || [])[0].name, "English (ASS / Main)");
+    // Subtitles: the page lists signs-and-songs first, but only the English
+    // full-dialogue ASS survives, and it is served through the normalizer.
+    const subs = s.subtitles || [];
+    check("subs: signs/songs/srt/sup dropped, dialogue kept", subs.length, 1);
+    check("subs: language is English", subs[0] && subs[0].language, "English");
+    check("subs: dialogue label kept", subs[0] && subs[0].name, "English (Dialogue)");
+    check(
+        "subs: served through the normalizer",
+        subs[0] && subs[0].url.indexOf("https://reanime-subs.shivam7042263411.workers.dev/sub/"),
+        0
+    );
+    check("subs: proxied url keeps the .ass extension", subs[0] && /\.ass$/.test(subs[0].url), true);
 
     // --- whole-show entry: external_seasons.tmdb = 0 -> absolute episode ----
     const op = makeSandbox();
@@ -351,6 +359,26 @@ check("manifest: SeaDex still registered", manifest.scrapers.filter((s) => s.id 
     vm.runInContext(source, noMap.sandbox);
     const nmRows = await noMap.sandbox.module.exports.getStreams(204832, "tv", 2, 1);
     check("e2e: a page without a season map is skipped", nmRows.length, 0);
+
+    // --- a page that only ships a signs track still returns it -------------
+    const signsOnly = makeSandbox();
+    const soBase = signsOnly.sandbox.fetch;
+    signsOnly.sandbox.fetch = async (url, options) => {
+        if (String(url).indexOf("flixcloud.cc/e/") !== -1) {
+            return textResp(
+                '<html><script>__DATA__=data: [null,null,{type:"data",data:{subtitles:[' +
+                    '{url:"https://subs.example/s.ass",language:"English (Signs & Songs)",format:"ass",default:true}' +
+                    '],obfuscation_seed:1,w_payload:"WP0"}}];</script></html>'
+            );
+        }
+        return soBase(url, options);
+    };
+    vm.createContext(signsOnly.sandbox);
+    vm.runInContext(source, signsOnly.sandbox);
+    const soRows = await signsOnly.sandbox.module.exports.getStreams(204832, "tv", 2, 1);
+    const soSubs = (soRows[0] || {}).subtitles || [];
+    check("subs: signs-only page still yields a track", soSubs.length, 1);
+    check("subs: signs fallback keeps its label", soSubs[0] && soSubs[0].name, "English (Signs & Songs)");
 
     // --- the page literal is parsed as data, never executed -----------------
     const evil = makeSandbox();

@@ -65,8 +65,8 @@ content id (TMDB / IMDb / Kitsu)
   Reanime (reanime.js)
     -> reanime.cz search -> the site's own page for this show and season
     -> /api/flix/<anilist>/<episode> -> its sub flixcloud links
-    -> decrypt the 1080p HLS playlist and relay it with a resolved key url
-    -> HLS master + every subtitle the page lists (ASS/SSA/SRT/PGS)
+-> decrypt the 1080p HLS playlist and relay it with a resolved key url
+    -> HLS master + English full-dialogue ASS/SSA at a fixed position and size
 ```
 
 The three do not merge or wait on each other.
@@ -210,11 +210,22 @@ Only the two small playlists pass through the relay.
 
 ### Subtitles
 
-Every subtitle the flixcloud page lists is returned, whatever its format — ASS,
-SSA, SRT and PGS included. The page's own label is split: `language` becomes
-"English" and `name` keeps "English (ASS / Main)", so multiple tracks for one
-language stay distinguishable. Subtitle hosts are fetched directly (no flixcloud
-referer is needed).
+A flixcloud page lists several English tracks and the **signs-and-songs** one
+comes first. Nuvio auto-selects the first English track, so returning the page
+order showed OP/ED typesetting with almost no dialogue — indistinguishable from
+"no subtitles". The provider therefore keeps only:
+
+- English `.ass`/`.ssa` **full-dialogue** tracks (signs, songs, karaoke,
+  honorific and forced labels are dropped, as are `.srt` and `.sup`),
+- the page's `default:true` track first, and
+- a signs track only when a page ships nothing else.
+
+Each kept file is served through the Reanime addon Worker
+(`https://reanime-subs.shivam7042263411.workers.dev/sub/<encoded>.ass`), which
+rewrites dialogue to one fixed geometry — `Fontsize 80` and `MarginV 60` at
+1080p, bottom-anchored, signs untouched — so every release renders at the same
+height and size. Subtitle hosts are fetched directly (no flixcloud referer is
+needed).
 
 ## Content ids
 
@@ -266,7 +277,7 @@ A Reanime row is a different shape — streaming, not torrent:
   provider: "reanime",
   type: "hls",
   headers: { Referer: "https://flixcloud.cc/", "User-Agent": "..." },
-  subtitles: [{ url: "...", language: "English", name: "English (ASS / Main)" }]
+  subtitles: [{ url: "https://reanime-subs.../sub/...ass.ass", language: "English", name: "English (Dialogue)" }]
 }
 ```
 
@@ -356,10 +367,12 @@ Each provider is bounded on its own; none waits on another.
   Reanime row.
 - Reanime depends on **enc-dec.app** for flixcloud decryption. If that service is
   down, Reanime returns nothing; the torrent providers are unaffected.
-- Reanime's `data:` master embeds the full video and audio playlists, so the
-  returned URL is large (roughly 100 KB for a 24-minute episode and larger for a
-  long one). It is built to stay under the app's URL limits, but it is much
-  bigger than a normal stream URL.
+- Subtitles are normalized by the Reanime addon Worker. If it is down, the
+  stream still plays but the subtitle track fails to load; the raw, unstyled
+  file is not used as a fallback.
+- Reanime's stream URL points at the Worker relay (`/hls/master`), so playback
+  needs the Worker reachable as well as enc-dec.app. Segments still come
+  straight from the flixcloud CDN with the returned Referer.
 - Reanime is **sub-only**. The provider never selects a dub server, and on a sub
   stream it keeps the Japanese audio rendition and drops the English one.
 

@@ -15,7 +15,7 @@
 //     that a WebAssembly function derives on each page load). QuickJS has no
 //     WebAssembly, so the provider asks enc-dec.app to run the page's own
 //     decryption (the same service the CloudStream plugin uses).
-//   * the playlists come back through a small relay (HLS_BASE). flixcloud
+//   * the playlists come back through a small relay (WORKER_BASE). flixcloud
 //     names its AES key as a relative `key.bin`, which a player resolves
 //     against enc-dec.app and 404s; mpv also treats `data:` as a file path and
 //     skips AES for `data://`. The relay resolves that URI against the real CDN
@@ -33,7 +33,7 @@ var TMDB_BASE = "https://api.themoviedb.org/3";
 // addon). flixcloud names its AES key as a relative `key.bin`, which a player
 // resolves against enc-dec.app and 404s; mpv also refuses `data:` playlists and
 // skips AES for `data://`. The relay serves the playlists with that URL fixed.
-var HLS_BASE = "https://reanime-subs.shivam7042263411.workers.dev";
+var WORKER_BASE = "https://reanime-subs.shivam7042263411.workers.dev";
 
 var UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -45,7 +45,7 @@ var FLIX_HEADERS = { "User-Agent": UA, Referer: "https://flixcloud.cc/" };
 // are the source of truth. Cap the lookups to stay inside Nuvio's 60s budget.
 var MAX_CANDIDATE_PAGES = 4;
 var MAX_SEARCHES = 3;
-var MAX_SUBTITLES = 40;
+var MAX_SUBTITLES = 8;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -530,19 +530,54 @@ function attribute(line, name) {
 // Result building
 // ---------------------------------------------------------------------------
 
+// flixcloud lists several English tracks and the signs-and-songs one comes
+// first. Nuvio auto-selects the first English track, so returning that order
+// shows OP/ED typesetting with almost no dialogue — which reads as "the plugin
+// never scraped subtitles". Keep English full-dialogue ASS/SSA only (falling
+// back to a signs track when a page has nothing else), prefer the page's
+// default track, and serve each file through the Worker so its position and
+// size are fixed across releases.
+var SUBTITLE_FORMAT = /\.(ass|ssa)(?:[?#]|$)/i;
+var SUBTITLE_SIGN =
+    /\b(sign|signs|song|songs|op|ed|opening|ending|karaoke|typeset|credit|credits|lyric|lyrics|honorific|forced)\b/i;
+
+function subtitleEntry(row) {
+    var url = String(row.url || "");
+    if (!/^https?:\/\//i.test(url) || !SUBTITLE_FORMAT.test(url)) return null;
+    var label = String(row.language || "").trim();
+    if (!/^english\b/i.test(label)) return null;
+    var ext = /\.ssa(?:[?#]|$)/i.test(url) ? ".ssa" : ".ass";
+    return {
+        source: url,
+        url: WORKER_BASE + "/sub/" + encodeURIComponent(url) + ext,
+        name: label,
+        full: !SUBTITLE_SIGN.test(label),
+        isDefault: row.default === true
+    };
+}
+
 function subtitleList(raw) {
+    var full = [];
+    var signs = [];
+    var seen = {};
+    for (var i = 0; i < raw.length && i < 200; i++) {
+        var entry = subtitleEntry(raw[i] || {});
+        if (!entry || seen[entry.url]) continue;
+        seen[entry.url] = true;
+        (entry.full ? full : signs).push(entry);
+    }
+    var chosen = full.length ? full : signs;
+    if (chosen.length > MAX_SUBTITLES) chosen = chosen.slice(0, MAX_SUBTITLES);
+    chosen.sort(function (a, b) {
+        return (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0);
+    });
     var out = [];
-    for (var i = 0; i < raw.length && out.length < MAX_SUBTITLES; i++) {
-        var row = raw[i] || {};
-        var url = String(row.url || "");
-        if (!url || url.indexOf("http") !== 0) continue;
-        var label = String(row.language || row.format || "Unknown").trim();
+    for (var j = 0; j < chosen.length; j++) {
         out.push({
-            id: url,
-            url: url,
-            // "English (ASS / Main)" -> language "English", name keeps the format.
-            language: label.replace(/\s*\(.*$/, "").trim() || "Unknown",
-            name: label || "Subtitle"
+            id: chosen[j].url,
+            url: chosen[j].url,
+            language: "English",
+            name: chosen[j].name || "English (Dialogue)"
         });
     }
     return out;
@@ -550,7 +585,7 @@ function subtitleList(raw) {
 
 /**
  * Turn one flixcloud episode page into a single 1080p stream served through the
- * relay (HLS_BASE). Returns null when the source has no 1080p variant.
+ * relay (WORKER_BASE). Returns null when the source has no 1080p variant.
  */
 async function buildStream(link, serverName, showTitle, episodeLabel) {
     var source = await decryptMaster(link);
@@ -591,7 +626,7 @@ async function buildStream(link, serverName, showTitle, episodeLabel) {
     var url;
     if (audioLine && attribute(audioLine, "URI")) {
         url =
-            HLS_BASE +
+            WORKER_BASE +
             "/hls/master?m=" +
             encodeURIComponent(audioLine) +
             "&s=" +
@@ -599,7 +634,7 @@ async function buildStream(link, serverName, showTitle, episodeLabel) {
             "&v=" +
             encodeURIComponent(variantParseUrl);
     } else {
-        url = HLS_BASE + "/hls/pl?u=" + encodeURIComponent(variantParseUrl);
+        url = WORKER_BASE + "/hls/pl?u=" + encodeURIComponent(variantParseUrl);
     }
 
     return {
