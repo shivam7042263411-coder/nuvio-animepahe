@@ -1,10 +1,10 @@
 // Offline self-check for the Reanime streaming plugin. It runs the whole
 // pipeline against fixtures: TMDB -> reanime search/watch page -> flix API ->
-// the enc-dec flixcloud chain -> a self-contained m3u8. Asserts the rules that
+// the enc-dec flixcloud chain -> a relayed m3u8 URL. Asserts the rules that
 // matter: sub servers only, the Japanese audio rendition only, 1080p only,
-// every subtitle format kept (ASS/SSA/SRT/PGS), keys inlined so no relative URL
-// can resolve against the data: base, season mapping (including the
-// whole-show "external_seasons.tmdb = 0" case), and the Android TV host.
+// every subtitle format kept (ASS/SSA/SRT/PGS), the playlists handed to the
+// relay (never inlined), season mapping (including the whole-show
+// "external_seasons.tmdb = 0" case), and the Android TV host.
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -111,8 +111,7 @@ const AUDIO = [
     "",
 ].join("\n");
 
-const KEY = Buffer.from("0123456789abcdef");
-const KEY_B64 = KEY.toString("base64");
+
 
 const FLIX_HTML =
     "<html><body><script>__DATA__=data: [null,null,{type:\"data\",data:{" +
@@ -157,15 +156,7 @@ function jsonResp(body) {
         arrayBuffer: async () => new Uint8Array(Buffer.from(JSON.stringify(body), "utf8")).buffer,
     };
 }
-function bytesResp(bytes) {
-    return {
-        ok: true,
-        status: 200,
-        text: async () => "",
-        json: async () => ({}),
-        arrayBuffer: async () => new Uint8Array(bytes).buffer,
-    };
-}
+
 
 function searchSlugsFor(query) {
     const q = query.toLowerCase();
@@ -230,19 +221,13 @@ function makeSandbox(overrides) {
                 if (u.indexOf("720.m3u8") !== -1) throw new Error("720p playlist must not be fetched");
                 throw new Error("unexpected parse url " + u);
             }
-            if (u.indexOf("cdn.example/v/key.bin") !== -1) return bytesResp(KEY);
             throw new Error("unexpected fetch " + u);
         },
     };
     return { sandbox: Object.assign(sb, overrides || {}), calls };
 }
 
-function bytesOfDataUri(value) {
-    return Buffer.from(value.slice(value.indexOf(",") + 1), "base64");
-}
-function textOfDataUri(value) {
-    return bytesOfDataUri(value).toString("utf8");
-}
+
 
 const failures = [];
 function check(name, actual, expected) {
@@ -281,31 +266,17 @@ check("manifest: SeaDex still registered", manifest.scrapers.filter((s) => s.id 
     check("e2e: sub link fetched once (deduped)", calls.flixPages.filter((u) => u === FLIX_LINK).length, 1);
     check("e2e: dub server never fetched", calls.flixPages.some((u) => u.indexOf("dublink") !== -1), false);
 
-    check("stream: self-contained data uri", s.url && s.url.indexOf("data:application/vnd.apple.mpegurl;base64,"), 0);
-    check("stream: no relative key leaks", s.url.indexOf("key.bin") === -1, true);
+    const HLS = "https://reanime-subs.shivam7042263411.workers.dev";
+    check("stream: relayed over http", s.url.indexOf(HLS + "/hls/master?") === 0, true);
+    check("stream: no data uri", s.url.indexOf("data:") === -1, true);
 
-    const master = textOfDataUri(s.url);
-    const masterLines = master.split("\n").filter(Boolean);
-    check("master: single variant", masterLines.filter((l) => l.indexOf("#EXT-X-STREAM-INF") === 0).length, 1);
-    check("master: variant is 1080p", masterLines.filter((l) => l.indexOf("#EXT-X-STREAM-INF") === 0).join("").indexOf("1920x1080") !== -1, true);
-    check("master: 720p dropped", master.indexOf("1280x720") === -1, true);
-    check("master: single audio rendition", masterLines.filter((l) => l.indexOf("#EXT-X-MEDIA") === 0).length, 1);
-    check("master: Japanese rendition kept", masterLines.filter((l) => l.indexOf("#EXT-X-MEDIA") === 0).join("").indexOf('LANGUAGE="jpn"') !== -1, true);
-    check("master: English rendition dropped", master.indexOf('LANGUAGE="eng"') === -1, true);
-
-    const nested = masterLines.filter((l) => l.indexOf("data:") === 0);
-    check("master: one nested playlist (video)", nested.length, 1);
-    const variant = textOfDataUri(nested[0]);
-    check("variant: key inlined", variant.indexOf('URI="data:application/octet-stream;base64,' + KEY_B64 + '"') !== -1, true);
-    check("variant: key.bin gone", variant.indexOf("key.bin") === -1, true);
-    check("variant: all segments absolute", variant.split("\n").filter((l) => l && l[0] !== "#").every((l) => /^https:\/\//.test(l)), true);
-    check("variant: every segment kept", variant.split("\n").filter((l) => l && l[0] !== "#").length, 2);
-
-    const audioData = (masterLines.filter((l) => l.indexOf("#EXT-X-MEDIA") === 0)[0].match(/URI="([^"]*)"/) || [])[1];
-    check("audio: rendition is a data uri", (audioData || "").indexOf("data:application/vnd.apple.mpegurl;base64,"), 0);
-    const audio = textOfDataUri(audioData);
-    check("audio: key inlined", audio.indexOf('URI="data:application/octet-stream;base64,' + KEY_B64 + '"') !== -1, true);
-    check("audio: segments absolute", audio.split("\n").filter((l) => l && l[0] !== "#").every((l) => /^https:\/\//.test(l)), true);
+    const params = new URLSearchParams(s.url.slice(s.url.indexOf("?") + 1));
+    check("relay: 1080p stream-inf", (params.get("s") || "").indexOf("RESOLUTION=1920x1080") !== -1, true);
+    check("relay: 720p dropped", (params.get("s") || "").indexOf("1280x720") === -1, true);
+    check("relay: Japanese audio kept", (params.get("m") || "").indexOf('LANGUAGE="jpn"') !== -1, true);
+    check("relay: English audio dropped", (params.get("m") || "").indexOf('LANGUAGE="eng"') === -1, true);
+    check("relay: video is the 1080p playlist", (params.get("v") || "").indexOf("video.m3u8") !== -1, true);
+    check("relay: audio is the Japanese playlist", (params.get("m") || "").indexOf("native.m3u8") !== -1, true);
 
     check("e2e: dub audio never fetched", calls.parse.some((u) => u.indexOf("english.m3u8") !== -1), false);
     check("e2e: 720p never fetched", calls.parse.some((u) => u.indexOf("720.m3u8") !== -1), false);

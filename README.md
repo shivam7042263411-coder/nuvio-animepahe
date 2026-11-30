@@ -65,8 +65,8 @@ content id (TMDB / IMDb / Kitsu)
   Reanime (reanime.js)
     -> reanime.cz search -> the site's own page for this show and season
     -> /api/flix/<anilist>/<episode> -> its sub flixcloud links
-    -> decrypt the 1080p HLS playlist and inline the AES key
-    -> data: m3u8 + every subtitle the page lists (ASS/SSA/SRT/PGS)
+    -> decrypt the 1080p HLS playlist and relay it with a resolved key url
+    -> HLS master + every subtitle the page lists (ASS/SSA/SRT/PGS)
 ```
 
 The three do not merge or wait on each other.
@@ -183,7 +183,7 @@ servers. So the provider uses the site's own pages:
    a fallback. If no page matches the season, Reanime returns nothing rather than
    guess.
 
-### Why a data: URI
+### Why a small relay
 
 flixcloud obfuscates every playlist body (base64 + XOR with a key its page
 derives in WebAssembly), and QuickJS has no WebAssembly. The provider asks
@@ -193,19 +193,20 @@ chain the CloudStream plugin uses — then:
 - Parses the page's embedded `data: [...]` literal as **data only** (no `eval`),
   so a compromised page cannot execute code inside the plugin, which holds the
   TMDB key.
+- Keeps the **1920x1080** `EXT-X-STREAM-INF` variant and the `DEFAULT=YES`
+  audio rendition (Japanese), and nothing else.
+- Hands those two playlist URLs to a tiny relay (the `/hls` routes on the
+  Reanime subtitle Worker at
+  `https://reanime-subs.shivam7042263411.workers.dev`). The relay serves the
+  playlists with flixcloud's relative `URI="key.bin"` resolved against the real
+  CDN url, so the player fetches a valid `https` AES key.
 
-- Keeps the **1920x1080** `EXT-X-STREAM-INF` variant and nothing else.
-- Fetches the `key.bin` (16 bytes) and inlines it as a `data:` URI, because a
-  relative `URI="key.bin"` would resolve against the playlist's base, which is
-  the `data:` document. No relative URL can be allowed to survive.
-- Keeps only the `DEFAULT=YES` audio rendition (Japanese) and inlines its
-  playlist the same way.
-- Emits a `data:application/vnd.apple.mpegurl;base64,...` master whose variant
-  and audio entries are themselves `data:` m3u8s.
-
+A `data:` playlist is not an option: mpv (what Nuvio desktop uses) treats
+`data:` as a file path, and ffmpeg skips AES for `data://` and decodes the
+ciphertext as PNG. The key has to stay a real `https` URL for the same reason.
 Segments stay on flixcloud's CDN and require `Referer: https://flixcloud.cc/`;
 that header rides on the result, and Nuvio applies it to every segment request.
-The playlist is self-contained, so no request goes back through the plugin.
+Only the two small playlists pass through the relay.
 
 ### Subtitles
 
@@ -259,7 +260,7 @@ A Reanime row is a different shape — streaming, not torrent:
 {
   title: "MASHLE: MAGIC AND MUSCLES S2E1",
   name: "Reanime HD-1 (Sub)",
-  url: "data:application/vnd.apple.mpegurl;base64,...", // self-contained master
+  url: "https://reanime-subs.shivam7042263411.workers.dev/hls/master?...", // relayed master
   quality: "1080p",
   language: "Sub",
   provider: "reanime",
@@ -269,8 +270,9 @@ A Reanime row is a different shape — streaming, not torrent:
 }
 ```
 
-`type: "hls"` makes Nuvio build a Media3 HLS source, and `DefaultDataSource`
-reads the `data:` master without touching the network.
+`type: "hls"` makes Nuvio build a Media3 HLS source; the relay serves the
+master, variant and audio playlists, and the player fetches the CDN segments
+directly with the returned Referer.
 
 Nuvio renders `name` as the bold row label and builds the subtitle from
 `quality • size • language`. It then **re-sorts every plugin row** with

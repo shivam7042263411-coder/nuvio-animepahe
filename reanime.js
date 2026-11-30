@@ -15,9 +15,11 @@
 //     that a WebAssembly function derives on each page load). QuickJS has no
 //     WebAssembly, so the provider asks enc-dec.app to run the page's own
 //     decryption (the same service the CloudStream plugin uses).
-//   * the player gets a self-contained m3u8 as a data: URI. Aes128 keys are
-//     inlined, segment URLs are absolute, so no relative URL can resolve
-//     against the data: base. Only 1080p is returned.
+//   * the playlists come back through a small relay (HLS_BASE). flixcloud
+//     names its AES key as a relative `key.bin`, which a player resolves
+//     against enc-dec.app and 404s; mpv also treats `data:` as a file path and
+//     skips AES for `data://`. The relay resolves that URI against the real CDN
+//     url. Only 1080p and the Japanese audio rendition are returned.
 //
 // Segments require `Referer: https://flixcloud.cc/`; that header rides on the
 // stream result and is applied to every segment request by the player.
@@ -26,6 +28,12 @@
 var REANIME_BASE = "https://reanime.cz";
 var ENCDEC_BASE = "https://enc-dec.app/api";
 var TMDB_BASE = "https://api.themoviedb.org/3";
+
+// Playlist relay (the /hls routes on the same Worker as the Reanime subtitle
+// addon). flixcloud names its AES key as a relative `key.bin`, which a player
+// resolves against enc-dec.app and 404s; mpv also refuses `data:` playlists and
+// skips AES for `data://`. The relay serves the playlists with that URL fixed.
+var HLS_BASE = "https://reanime-subs.shivam7042263411.workers.dev";
 
 var UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -46,27 +54,6 @@ var MAX_SUBTITLES = 40;
 function toInt(value, fallback) {
     var n = parseInt(value, 10);
     return isNaN(n) ? fallback : n;
-}
-
-function absoluteUrl(value, base) {
-    var v = String(value || "").trim();
-    if (!v) return v;
-    if (/^[a-z][a-z0-9+.-]*:/i.test(v)) return v;
-    if (v.charAt(0) === "/") {
-        var m = String(base).match(/^([a-z][a-z0-9+.-]*:\/\/[^/]+)/i);
-        return (m ? m[1] : "") + v;
-    }
-    return String(base).replace(/[?#].*$/, "").replace(/[^/]*$/, "") + v;
-}
-
-function innerUrl(parseUrl) {
-    var m = String(parseUrl || "").match(/[?&]url=([^&]+)/);
-    if (!m) return null;
-    try {
-        return decodeURIComponent(m[1]);
-    } catch (e) {
-        return null;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -115,56 +102,6 @@ async function postJson(url, body, label) {
     var json = await res.json();
     if (json && json.status === 200 && json.result) return json.result;
     throw new Error(label + " rejected: " + (json && (json.error || json.status)));
-}
-
-// ---------------------------------------------------------------------------
-// Base64 / data URI. btoa is latin1-only, so encode UTF-8 bytes explicitly.
-// ---------------------------------------------------------------------------
-
-var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-function utf8Bytes(value) {
-    var text = String(value);
-    var out = [];
-    for (var i = 0; i < text.length; i++) {
-        var c = text.charCodeAt(i);
-        if (c < 0x80) {
-            out.push(c);
-        } else if (c < 0x800) {
-            out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
-        } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
-            var next = text.charCodeAt(++i);
-            var cp = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00);
-            out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-        } else {
-            out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
-        }
-    }
-    return out;
-}
-
-function base64OfBytes(bytes) {
-    var out = "";
-    for (var i = 0; i < bytes.length; i += 3) {
-        var a = bytes[i];
-        var hasB = i + 1 < bytes.length;
-        var hasC = i + 2 < bytes.length;
-        var b = hasB ? bytes[i + 1] : 0;
-        var c = hasC ? bytes[i + 2] : 0;
-        out += B64.charAt(a >> 2);
-        out += B64.charAt(((a & 3) << 4) | (b >> 4));
-        out += hasB ? B64.charAt(((b & 15) << 2) | (c >> 6)) : "=";
-        out += hasC ? B64.charAt(c & 63) : "=";
-    }
-    return out;
-}
-
-function dataUri(mime, text) {
-    return dataUriBytes(mime, utf8Bytes(text));
-}
-
-function dataUriBytes(mime, bytes) {
-    return "data:" + mime + ";base64," + base64OfBytes(bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -589,27 +526,6 @@ function attribute(line, name) {
     return m ? m[1] : null;
 }
 
-/**
- * Inline the AES key (16 bytes) so no relative URL resolves against data:,
- * and make any relative init-segment URL absolute against the original
- * playlist. (The current flixcloud playlists have neither relative segments
- * nor EXT-X-MAP, but a future one must not silently break.)
- */
-function rewritePlaylist(playlist, keyUri, originalUrl) {
-    var lines = playlist.split(/\r?\n/);
-    for (var i = 0; i < lines.length; i++) {
-        var line = lines[i];
-        if (line.indexOf("#EXT-X-KEY") === 0 && !/METHOD=NONE/.test(line) && line.indexOf('URI="data:') === -1) {
-            if (keyUri) lines[i] = line.replace(/URI="[^"]*"/, 'URI="' + keyUri + '"');
-        } else if (line.indexOf("#EXT-X-MAP") === 0 && originalUrl) {
-            lines[i] = line.replace(/URI="([^"]*)"/, function (_, uri) {
-                return 'URI="' + absoluteUrl(uri, originalUrl) + '"';
-            });
-        }
-    }
-    return lines.join("\n");
-}
-
 // ---------------------------------------------------------------------------
 // Result building
 // ---------------------------------------------------------------------------
@@ -633,8 +549,8 @@ function subtitleList(raw) {
 }
 
 /**
- * Turn one flixcloud episode page into a single 1080p stream whose playlists
- * are data: URIs. Returns null when the source has no 1080p variant.
+ * Turn one flixcloud episode page into a single 1080p stream served through the
+ * relay (HLS_BASE). Returns null when the source has no 1080p variant.
  */
 async function buildStream(link, serverName, showTitle, episodeLabel) {
     var source = await decryptMaster(link);
@@ -660,29 +576,6 @@ async function buildStream(link, serverName, showTitle, episodeLabel) {
     }
     if (!variantParseUrl) return null;
 
-    var variantOriginal = innerUrl(variantParseUrl);
-    var keyUrl = variantOriginal
-        ? variantOriginal.replace(/[?#].*$/, "").replace(/[^/]*$/, "") + "key.bin"
-        : null;
-
-    // One 16-byte key per stream, shared by the video and audio playlists.
-    var keyUri = keyUrl;
-    if (keyUrl) {
-        try {
-            var keyResponse = await fetch(keyUrl, { headers: FLIX_HEADERS });
-            if (keyResponse.ok) {
-                var keyBytes = new Uint8Array(await keyResponse.arrayBuffer());
-                if (keyBytes.length === 16) keyUri = dataUriBytes("application/octet-stream", keyBytes);
-            }
-        } catch (e) {
-            console.error("[reanime] key unavailable, falling back to its URL: " + (e && e.message));
-        }
-    }
-
-    var variantPlaylist = await fetchPlainPlaylist(variantParseUrl, source.wPayload);
-    variantPlaylist = rewritePlaylist(variantPlaylist, keyUri, variantOriginal);
-    var variantData = dataUri("application/vnd.apple.mpegurl", variantPlaylist);
-
     // The sub experience is the Japanese audio rendition; drop the dub.
     var audioLine = null;
     for (var a = 0; a < lines.length; a++) {
@@ -692,46 +585,27 @@ async function buildStream(link, serverName, showTitle, episodeLabel) {
         if (/DEFAULT=YES/.test(candidate)) break;
     }
 
-    var audioData = null;
-    if (audioLine) {
-        var audioUri = attribute(audioLine, "URI");
-        if (audioUri) {
-            var audio = await fetchPlainPlaylist(audioUri, source.wPayload);
-            audio = rewritePlaylist(audio, keyUri, innerUrl(audioUri));
-            audioData = dataUri("application/vnd.apple.mpegurl", audio);
-        }
+    // Hand the chosen 1080p video + Japanese audio playlists to the relay, which
+    // resolves flixcloud's relative `key.bin` against the real CDN url. A player
+    // cannot do that from the parse URL, and data: playlists skip AES in mpv.
+    var url;
+    if (audioLine && attribute(audioLine, "URI")) {
+        url =
+            HLS_BASE +
+            "/hls/master?m=" +
+            encodeURIComponent(audioLine) +
+            "&s=" +
+            encodeURIComponent(lines[variantLine]) +
+            "&v=" +
+            encodeURIComponent(variantParseUrl);
+    } else {
+        url = HLS_BASE + "/hls/pl?u=" + encodeURIComponent(variantParseUrl);
     }
 
-    var out = [];
-    var keepVariant = false;
-    for (var k = 0; k < lines.length; k++) {
-        var line = lines[k];
-        if (line.indexOf("#EXT-X-MEDIA") === 0) {
-            if (line !== audioLine) continue;
-            out.push(audioData ? line.replace(/URI="[^"]*"/, 'URI="' + audioData + '"') : line);
-            continue;
-        }
-        if (line.indexOf("#EXT-X-STREAM-INF") === 0) {
-            var r = resolutionOf(line);
-            keepVariant = !!r && r.height === 1080;
-            if (keepVariant) out.push(line);
-            continue;
-        }
-        if (line && line.charAt(0) !== "#") {
-            if (keepVariant) {
-                out.push(variantData);
-                keepVariant = false;
-            }
-            continue;
-        }
-        out.push(line);
-    }
-
-    var masterData = dataUri("application/vnd.apple.mpegurl", out.join("\n"));
     return {
         name: "Reanime " + serverName + " (Sub)",
         title: showTitle + (episodeLabel ? " " + episodeLabel : ""),
-        url: masterData,
+        url: url,
         quality: "1080p",
         provider: "reanime",
         language: "Sub",
