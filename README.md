@@ -190,6 +190,10 @@ derives in WebAssembly), and QuickJS has no WebAssembly. The provider asks
 [enc-dec.app](https://enc-dec.app) to run the page's own decryption — the same
 chain the CloudStream plugin uses — then:
 
+- Parses the page's embedded `data: [...]` literal as **data only** (no `eval`),
+  so a compromised page cannot execute code inside the plugin, which holds the
+  TMDB key.
+
 - Keeps the **1920x1080** `EXT-X-STREAM-INF` variant and nothing else.
 - Fetches the `key.bin` (16 bytes) and inlines it as a `data:` URI, because a
   relative `URI="key.bin"` would resolve against the playlist's base, which is

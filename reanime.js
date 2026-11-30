@@ -418,10 +418,122 @@ function extractFlixData(html) {
         }
     }
     if (end < 0) throw new Error("flixcloud data literal is unterminated");
-    var arr = new Function("return " + text.slice(start, end + 1))();
+    var arr = parseLiteral(text.slice(start, end + 1));
     var data = arr && arr[2] && arr[2].data;
     if (!data) throw new Error("flixcloud data literal has no payload");
     return data;
+}
+
+/**
+ * Parse the page's data literal as data only. The page is remote and the plugin
+ * has TMDB_API_KEY in scope, so the literal is never eval'd: only arrays,
+ * objects, strings, numbers, booleans and null are accepted. Anything else
+ * (a call, a template literal, a regex) throws and the stream is skipped.
+ *
+ * It also covers the literals a bundler emits: `!0`/`!1`, `undefined` and
+ * `void 0`.
+ */
+function parseLiteral(text) {
+    var i = 0;
+
+    function fail(what) {
+        throw new Error("flixcloud literal: " + what + " at " + i);
+    }
+    function ws() {
+        while (i < text.length && /\s/.test(text.charAt(i))) i++;
+    }
+    function value() {
+        ws();
+        var c = text.charAt(i);
+        if (c === "{") return objectValue();
+        if (c === "[") return arrayValue();
+        if (c === '"' || c === "'") return stringValue();
+        if (c === "-" || (c >= "0" && c <= "9")) return numberValue();
+        if (c === "!") {
+            if (text.substr(i, 2) === "!0") { i += 2; return true; }
+            if (text.substr(i, 2) === "!1") { i += 2; return false; }
+            fail("unexpected !");
+        }
+        if (text.substr(i, 4) === "true") { i += 4; return true; }
+        if (text.substr(i, 5) === "false") { i += 5; return false; }
+        if (text.substr(i, 4) === "null" || text.substr(i, 9) === "undefined") {
+            i += text.substr(i, 9) === "undefined" ? 9 : 4;
+            return null;
+        }
+        if (text.substr(i, 6) === "void 0") { i += 6; return null; }
+        fail("unexpected " + c);
+    }
+    function objectValue() {
+        var out = {};
+        i++;
+        ws();
+        if (text.charAt(i) === "}") { i++; return out; }
+        while (true) {
+            ws();
+            var key = text.charAt(i) === '"' || text.charAt(i) === "'" ? stringValue() : keyName();
+            ws();
+            if (text.charAt(i) !== ":") fail("expected :");
+            i++;
+            out[key] = value();
+            ws();
+            var close = text.charAt(i++);
+            if (close === "}") return out;
+            if (close !== ",") fail("expected , or }");
+        }
+    }
+    function arrayValue() {
+        var out = [];
+        i++;
+        ws();
+        if (text.charAt(i) === "]") { i++; return out; }
+        while (true) {
+            out.push(value());
+            ws();
+            var close = text.charAt(i++);
+            if (close === "]") return out;
+            if (close !== ",") fail("expected , or ]");
+        }
+    }
+    function keyName() {
+        var m = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(text.slice(i));
+        if (!m) fail("bad key");
+        i += m[0].length;
+        return m[0];
+    }
+    function numberValue() {
+        var m = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(text.slice(i));
+        if (!m) fail("bad number");
+        i += m[0].length;
+        return Number(m[0]);
+    }
+    function stringValue() {
+        var quote = text.charAt(i++);
+        var out = "";
+        while (i < text.length) {
+            var c = text.charAt(i++);
+            if (c === "\\") {
+                var e = text.charAt(i++);
+                if (e === "n") out += "\n";
+                else if (e === "r") out += "\r";
+                else if (e === "t") out += "\t";
+                else if (e === "b") out += "\b";
+                else if (e === "f") out += "\f";
+                else if (e === "u") { out += String.fromCharCode(parseInt(text.substr(i, 4), 16)); i += 4; }
+                else out += e === "x" ? String.fromCharCode(parseInt(text.substr(i, 2), 16)) : e;
+                if (e === "x") i += 2;
+            } else if (c === quote) {
+                return out;
+            } else {
+                out += c;
+            }
+        }
+        fail("unterminated string");
+    }
+
+    var result = value();
+    ws();
+    if (i !== text.length) fail("trailing data");
+    return result;
 }
 
 async function decryptMaster(link) {

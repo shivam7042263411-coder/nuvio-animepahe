@@ -122,7 +122,7 @@ const FLIX_HTML =
     '{url:"https://subs.example/c.srt",language:"Spanish (SRT / Main)",format:"srt"},' +
     '{url:"https://subs.example/d.sup",language:"English (PGS / Forced)",format:"sup"}' +
     "]," +
-    'obfuscation_seed:12345,w_payload:"WP0"' +
+    'obfuscation_seed:12345,w_payload:"WP0",flag:!0,off:!1,missing:undefined,nothing:void 0,escaped:"a\\u0041b\\x42"' +
     "}}];</script></body></html>";
 
 const FLIX_LINK = "https://flixcloud.cc/e/lv9jnlkf0llo?v=1";
@@ -380,6 +380,25 @@ check("manifest: SeaDex still registered", manifest.scrapers.filter((s) => s.id 
     vm.runInContext(source, noMap.sandbox);
     const nmRows = await noMap.sandbox.module.exports.getStreams(204832, "tv", 2, 1);
     check("e2e: a page without a season map is skipped", nmRows.length, 0);
+
+    // --- the page literal is parsed as data, never executed -----------------
+    const evil = makeSandbox();
+    evil.sandbox.pwned = false;
+    const evilBase = evil.sandbox.fetch;
+    evil.sandbox.fetch = async (url, options) => {
+        if (String(url).indexOf("flixcloud.cc/e/") !== -1) {
+            return textResp(
+                "<html><script>__DATA__=data: [null,null,{type:\"data\",data:{subtitles:[]," +
+                    "evil:(globalThis.pwned=true)}}];</script></html>"
+            );
+        }
+        return evilBase(url, options);
+    };
+    vm.createContext(evil.sandbox);
+    vm.runInContext(source, evil.sandbox);
+    const evilRows = await evil.sandbox.module.exports.getStreams(204832, "tv", 2, 1);
+    check("e2e: a code-bearing page yields no stream", evilRows.length, 0);
+    check("e2e: a code-bearing page is never executed", evil.sandbox.pwned, false);
 
     // --- Android TV host: no timers ----------------------------------------
     const tv = makeSandbox();
