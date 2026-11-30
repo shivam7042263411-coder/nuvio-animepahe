@@ -479,6 +479,8 @@ function parseLiteral(text) {
             var close = text.charAt(i++);
             if (close === "}") return out;
             if (close !== ",") fail("expected , or }");
+            ws();
+            if (text.charAt(i) === "}") { i++; return out; }
         }
     }
     function arrayValue() {
@@ -492,6 +494,8 @@ function parseLiteral(text) {
             var close = text.charAt(i++);
             if (close === "]") return out;
             if (close !== ",") fail("expected , or ]");
+            ws();
+            if (text.charAt(i) === "]") { i++; return out; }
         }
     }
     function keyName() {
