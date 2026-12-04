@@ -421,6 +421,22 @@ check("manifest: SeaDex still registered", manifest.scrapers.filter((s) => s.id 
     const empty = await down.sandbox.module.exports.getStreams(204832, "tv", 2, 1);
     check("e2e: reanime down returns empty", empty.length, 0);
 
+    // --- a transient 403 (Cloudflare throttle) is retried, not fatal --------
+    const flaky = makeSandbox();
+    const flakyBase = flaky.sandbox.fetch;
+    let searchHits = 0;
+    flaky.sandbox.fetch = async (url, options) => {
+        if (String(url).indexOf("reanime.cz/search?q=") !== -1 && searchHits++ === 0) {
+            return { ok: false, status: 403, text: async () => "", json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) };
+        }
+        return flakyBase(url, options);
+    };
+    vm.createContext(flaky.sandbox);
+    vm.runInContext(source, flaky.sandbox);
+    const flakyRows = await flaky.sandbox.module.exports.getStreams(204832, "tv", 2, 1);
+    check("e2e: a transient 403 is retried", flakyRows.length, 1);
+    check("e2e: retry re-asked the search", searchHits >= 2, true);
+
     console.log(failures.length ? `\n${failures.join("\n")}\n\n${failures.length} FAILED` : "\nALL PASS");
     process.exit(failures.length ? 1 : 0);
 })();

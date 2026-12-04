@@ -71,7 +71,9 @@ async function request(url, options, label, attempts) {
             var res = await fetch(url, options);
             if (res.ok) return res;
             last = new Error(label + " HTTP " + res.status);
-            if (res.status >= 400 && res.status < 500) break;
+            // 403/429 from these Cloudflare-fronted hosts are momentary throttles,
+            // not bad credentials, so retry them like 5xx. Any other 4xx is final.
+            if (res.status >= 400 && res.status < 500 && res.status !== 403 && res.status !== 429) break;
         } catch (e) {
             last = e;
         }
