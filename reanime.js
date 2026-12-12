@@ -56,6 +56,11 @@ function toInt(value, fallback) {
     return isNaN(n) ? fallback : n;
 }
 
+function isPositiveInt(value) {
+    var n = parseInt(value, 10);
+    return !isNaN(n) && n > 0;
+}
+
 // ---------------------------------------------------------------------------
 // HTTP
 //
@@ -299,10 +304,10 @@ async function findEntry(info, season, episode, isMovie) {
 
         if (w.tmdbId && info.tmdbId && String(w.tmdbId) !== String(info.tmdbId)) continue;
 
-        if (isMovie) return { anilist: w.anilist, mal: w.mal, episode: 1, slug: w.slug };
+        if (isMovie) return { anilist: w.anilist, mal: w.mal, episode: 1, slug: w.slug, tmdb: w.tmdbId };
 
         if (w.season === toInt(season, 1)) {
-            return { anilist: w.anilist, mal: w.mal, episode: toInt(episode, 1), slug: w.slug };
+            return { anilist: w.anilist, mal: w.mal, episode: toInt(episode, 1), slug: w.slug, tmdb: w.tmdbId };
         }
         // One entry can span the whole show (external_seasons.tmdb = 0, e.g.
         // One Piece); the site numbers its episodes continuously there.
@@ -312,7 +317,8 @@ async function findEntry(info, season, episode, isMovie) {
                 anilist: w.anilist,
                 mal: w.mal,
                 episode: absolute || toInt(episode, 1),
-                slug: w.slug
+                slug: w.slug,
+                tmdb: w.tmdbId
             };
         }
         // A page that maps to a different season is the wrong show entry; never
@@ -598,8 +604,9 @@ function subtitleList(raw) {
 /**
  * Turn one flixcloud episode page into a single 1080p stream served through the
  * relay (WORKER_BASE). Returns null when the source has no 1080p variant.
+ * If isDub is true, picks the English audio track and labels the stream as Dub.
  */
-async function buildStream(link, serverName, showTitle, episodeLabel) {
+async function buildStream(link, serverName, showTitle, episodeLabel, isDub) {
     var source = await decryptMaster(link);
     var lines = source.master.split(/\r?\n/);
 
@@ -622,18 +629,21 @@ async function buildStream(link, serverName, showTitle, episodeLabel) {
     }
     if (!variantParseUrl) return null;
 
-    // The sub experience is the Japanese audio rendition; drop the dub.
+    // Pick audio: Japanese for sub, English for dub.
     var audioLine = null;
+    var wantLang = isDub ? "eng" : "jpn";
     for (var a = 0; a < lines.length; a++) {
         var candidate = lines[a];
         if (candidate.indexOf("#EXT-X-MEDIA") !== 0 || !/TYPE=AUDIO/.test(candidate)) continue;
-        if (/DEFAULT=YES/.test(candidate) || !audioLine) audioLine = candidate;
-        if (/DEFAULT=YES/.test(candidate)) break;
+        var lang = attribute(candidate, "LANGUAGE");
+        if (lang && lang.toLowerCase() === wantLang) {
+            audioLine = candidate;
+            break;
+        }
+        if (!audioLine && (/DEFAULT=YES/.test(candidate) || !audioLine)) audioLine = candidate;
     }
 
-    // Hand the chosen 1080p video + Japanese audio playlists to the relay, which
-    // resolves flixcloud's relative `key.bin` against the real CDN url. A player
-    // cannot do that from the parse URL, and data: playlists skip AES in mpv.
+    // Hand the chosen 1080p video + selected audio playlists to the relay.
     var url;
     if (audioLine && attribute(audioLine, "URI")) {
         url =
@@ -648,13 +658,16 @@ async function buildStream(link, serverName, showTitle, episodeLabel) {
         url = WORKER_BASE + "/hls/pl?u=" + encodeURIComponent(variantParseUrl);
     }
 
+    var label = isDub ? "Dub" : "Sub";
+    var lang = isDub ? "English" : "Sub";
+
     return {
-        name: "Reanime " + serverName + " (Sub)",
+        name: "Reanime " + serverName + " (" + label + ")",
         title: showTitle + (episodeLabel ? " " + episodeLabel : ""),
         url: url,
         quality: "1080p",
         provider: "reanime",
-        language: "Sub",
+        language: lang,
         type: "hls",
         headers: { Referer: "https://flixcloud.cc/", "User-Agent": UA },
         subtitles: subtitleList(source.subtitles)
@@ -665,7 +678,7 @@ async function buildStream(link, serverName, showTitle, episodeLabel) {
 // Entry point
 // ---------------------------------------------------------------------------
 
-async function episodeLinks(anilist, mal, episode) {
+async function episodeLinks(anilist, mal, episode, includeDub) {
     var url =
         REANIME_BASE +
         "/api/flix/" +
@@ -678,9 +691,11 @@ async function episodeLinks(anilist, mal, episode) {
     var links = [];
     for (var i = 0; i < servers.length; i++) {
         var s = servers[i] || {};
-        if (String(s.dataType || "").toLowerCase() !== "sub") continue;
-        if (!s.dataLink || links.some(function (x) { return x.link === s.dataLink; })) continue;
-        links.push({ link: s.dataLink, name: String(s.serverName || "HD") });
+        var dt = String(s.dataType || "").toLowerCase();
+        if (!includeDub && dt !== "sub") continue;
+        if (includeDub && dt !== "sub" && dt !== "dub") continue;
+        if (!s.dataLink || links.some(function (x) { return x.link === s.dataLink && x.type === dt; })) continue;
+        links.push({ link: s.dataLink, name: String(s.serverName || "HD"), type: dt });
     }
     return links;
 }
@@ -701,22 +716,35 @@ async function getStreams(tmdbId, mediaType, season, episode) {
             return results;
         }
 
-        var links = await episodeLinks(entry.anilist, entry.mal, entry.episode);
+        // Chinese anime (donghua) get both sub and dub; Japanese anime get sub only.
+        var isChinese = false;
+        if (entry.tmdb && isPositiveInt(entry.tmdb)) {
+            try {
+                var tmdbInfo = await getJson(TMDB_BASE + "/tv/" + encodeURIComponent(entry.tmdb) + "?api_key=" + TMDB_API_KEY, { Accept: "application/json" }, "tmdb lang");
+                isChinese = tmdbInfo && tmdbInfo.original_language === "zh";
+            } catch (e) {}
+        }
+
+        var links = await episodeLinks(entry.anilist, entry.mal, entry.episode, isChinese);
         console.log(
             "[reanime] S" + toInt(season, 1) + "E" + toInt(episode, 1) +
-            " slug=" + entry.slug + " ep=" + entry.episode + " servers=" + links.length
+            " slug=" + entry.slug + " ep=" + entry.episode + " servers=" + links.length + (isChinese ? " (zh: sub+dub)" : "")
         );
 
         var label = isMovie ? "" : "S" + toInt(season, 1) + "E" + toInt(episode, 1);
+        var seenServer = {};
         for (var i = 0; i < links.length; i++) {
+            var l = links[i];
+            var key = l.name + "|" + l.type;
+            if (seenServer[key]) continue;
+            seenServer[key] = true;
             try {
-                var stream = await buildStream(links[i].link, links[i].name, info.titles[0], label);
+                var stream = await buildStream(l.link, l.name, info.titles[0], label, l.type === "dub");
                 if (stream) {
                     results.push(stream);
-                    break; // HD-1 and HD-2 serve the same episode
                 }
             } catch (e) {
-                console.error("[reanime] " + links[i].name + " failed: " + (e && e.message));
+                console.error("[reanime] " + l.name + " failed: " + (e && e.message));
             }
         }
     } catch (e) {
