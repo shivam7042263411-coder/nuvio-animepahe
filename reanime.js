@@ -523,6 +523,16 @@ function resolutionOf(streamInfLine) {
     return m ? { width: toInt(m[1], 0), height: toInt(m[2], 0) } : null;
 }
 
+// Letterboxed 1080p masters (1920x816, 1920x800) are 1080p-class; the frame
+// itself is 816/800 rows because of the matte. Count the width too, exactly as
+// Vidly does, or those episodes look like they have no 1080p variant at all.
+function is1080pVariant(streamInfLine) {
+    var res = resolutionOf(streamInfLine);
+    if (!res) return false;
+    var height = Math.max(res.height, Math.round((res.width * 9) / 16));
+    return height >= 1080 && height < 1440;
+}
+
 function attribute(line, name) {
     var m = String(line || "").match(new RegExp(name + '="([^"]*)"'));
     return m ? m[1] : null;
@@ -541,7 +551,7 @@ function attribute(line, name) {
 // size are fixed across releases.
 var SUBTITLE_FORMAT = /\.(ass|ssa)(?:[?#]|$)/i;
 var SUBTITLE_SIGN =
-    /\b(sign|signs|song|songs|op|ed|opening|ending|karaoke|typeset|credit|credits|lyric|lyrics|honorific|forced)\b/i;
+    /\b(sign|signs|song|songs|op|ed|opening|ending|karaoke|typeset|credit|credits|lyric|lyrics|honorifics?|forced)\b/i;
 
 function subtitleEntry(row) {
     var url = String(row.url || "");
@@ -596,8 +606,7 @@ async function buildStream(link, serverName, showTitle, episodeLabel) {
     var variantLine = -1;
     for (var i = 0; i < lines.length; i++) {
         if (lines[i].indexOf("#EXT-X-STREAM-INF") !== 0) continue;
-        var res = resolutionOf(lines[i]);
-        if (res && res.height === 1080) {
+        if (is1080pVariant(lines[i])) {
             variantLine = i;
             break;
         }

@@ -86,6 +86,9 @@ const MASTER_720_ONLY = MASTER.split("\n")
     .filter((line) => !/RESOLUTION=1920x1080/.test(line) && line.indexOf("/video.m3u8") === -1)
     .join("\n");
 
+// Letterboxed 1080p (1920x816) is still the 1080p variant.
+const MASTER_LETTERBOX = MASTER.replace("RESOLUTION=1920x1080", "RESOLUTION=1920x816");
+
 const VARIANT = [
     "#EXTM3U",
     '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x11111111111111111111111111111111',
@@ -325,6 +328,24 @@ check("manifest: SeaDex still registered", manifest.scrapers.filter((s) => s.id 
     vm.runInContext(source, sd.sandbox);
     const sdRows = await sd.sandbox.module.exports.getStreams(204832, "tv", 2, 1);
     check("e2e: no 1080p means no stream", sdRows.length, 0);
+
+    // --- letterboxed 1080p: 1920x816 is a 1080p master, not 720p -----------
+    const lb = makeSandbox();
+    const lbFetch = lb.sandbox.fetch;
+    lb.sandbox.fetch = async (url, options) => {
+        if (String(url).indexOf("master.m3u8") !== -1) return textResp(MASTER_LETTERBOX);
+        return lbFetch(url, options);
+    };
+    vm.createContext(lb.sandbox);
+    vm.runInContext(source, lb.sandbox);
+    const lbRows = await lb.sandbox.module.exports.getStreams(204832, "tv", 2, 1);
+    check("e2e letterbox: stream returned", lbRows.length, 1);
+    check("e2e letterbox: labelled 1080p", (lbRows[0] || {}).quality, "1080p");
+    check(
+        "e2e letterbox: 816 variant chosen",
+        (new URLSearchParams(((lbRows[0] || {}).url || "").slice(((lbRows[0] || {}).url || "").indexOf("?") + 1)).get("s")) || "",
+        '#EXT-X-STREAM-INF:BANDWIDTH=5184,RESOLUTION=1920x816,AUDIO="audio",CODECS="avc1.64001f,mp4a.40.2"'
+    );
 
     // --- wrong-season guard: only a season-1 page exists for a season-2 ask --
     const wrongSeason = makeSandbox();
